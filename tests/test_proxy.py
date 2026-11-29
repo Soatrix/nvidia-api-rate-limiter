@@ -300,3 +300,64 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
                         "RATE_LIMIT_MAX_CONCURRENCY":"0"}, clear=True):
             with self.assertRaises(ValueError):
                 Config.from_env()
+
+    async def test_shutdown_drains_active_and_rejects_queued(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        closed = asyncio.Event()
+        class Slow(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                entered.set()
+                yield b"data: first\n\n"
+                await release.wait()
+                yield b"data: [DONE]\n\n"
+            async def aclose(self):
+                closed.set()
+        async def upstream(request):
+            self.calls.append((time.monotonic(), request))
+            return httpx.Response(200, stream=Slow())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+            self.app.client = client
+            a = asyncio.create_task(self.client.get("/v1/models"))
+            b = None
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                b = asyncio.create_task(self.client.get("/v1/models"))
+                for _ in range(100):
+                    if self.app.gate.waiters:
+                        break
+                    await asyncio.sleep(.001)
+                self.assertEqual(len(self.app.gate.waiters), 1)
+                self.app.begin_shutdown()
+                self.assertEqual((await asyncio.wait_for(b, 1)).status_code, 503)
+                self.assertEqual((await self.client.get("/health")).status_code, 503)
+                self.assertEqual((await self.client.get("/v1/models")).status_code, 503)
+                self.assertTrue((await self.client.get("/stats")).json()["draining"])
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(self.app.gate.active, 1)
+                release.set()
+                r = await asyncio.wait_for(a, 1)
+                self.assertEqual(r.status_code, 200)
+                self.assertIn(b"[DONE]", r.content)
+                self.assertTrue(closed.is_set())
+                self.assertEqual(self.app.gate.active, 0)
+                self.assertEqual(self.app.pending, 0)
+            finally:
+                release.set()
+                tasks = [task for task in (a, b) if task is not None]
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    def test_credentials_rejected_without_leaking_values(self):
+        cases = [
+            ({"NVIDIA_NIM_API_KEY": "", "RATE_LIMIT_PROXY_TOKEN": "x"*32}, "NVIDIA_NIM_API_KEY is missing"),
+            ({"NVIDIA_NIM_API_KEY": "secret-test-key", "RATE_LIMIT_PROXY_TOKEN": "short"}, "at least 32"),
+            ({"NVIDIA_NIM_API_KEY": "secret-test-key"*3, "RATE_LIMIT_PROXY_TOKEN": "secret-test-key"*3}, "must differ"),
+        ]
+        for env, message in cases:
+            with self.subTest(message=message), patch.dict("os.environ", env, clear=True):
+                with self.assertRaisesRegex(ValueError, message) as error:
+                    Config.from_env()
+                self.assertNotIn("secret-test-key", str(error.exception))

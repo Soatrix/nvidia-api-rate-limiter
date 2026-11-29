@@ -33,8 +33,26 @@ RATE_LIMIT_HOLDOUT=0
 RATE_LIMIT_MAX_ATTEMPTS=3
 RATE_LIMIT_QUEUE_TIMEOUT=300
 RATE_LIMIT_READ_TIMEOUT=600
+RATE_LIMIT_SHUTDOWN_TIMEOUT=90
 ```
 Generate a token with `openssl rand -hex 32`. For local Compose copy .env.example to .env, fill secrets, then `docker compose up -d --build`. Attach FCC to the same network; the standalone Compose file does not deploy FCC.
+
+### Safe updates and shutdown
+
+EasyPanel uses Docker Swarm service-level update settings. A Dockerfile cannot override those settings. Configure one replica, **stop-first** updates AND rollbacks, a 120-second stop grace period and a 60-second update monitor. The Compose example sets these values for deployments using it; EasyPanel-managed services must be configured separately. Drain agent work first, since even a graceful restart can interrupt requests that exceed the shutdown budget.
+
+For the Soatrix EasyPanel service, when safe to replace the container:
+
+```sh
+sudo docker service update \
+  --update-order stop-first --rollback-order stop-first \
+  --stop-grace-period 120s --update-monitor 60s \
+  soatrix-ai_rate-limiter
+```
+
+Verify these settings after subsequent EasyPanel redeployments; EasyPanel may overwrite them. Do not use start-first: two instances would have separate quota counters. The service's startup cooldown remains 60 seconds; health is locally available during that initial admission wait.
+
+SIGTERM closes admission immediately and wakes queued attempts with HTTP 503 and Retry-After (if their downstream connection is still open). Active streams can complete within Uvicorn's 90-second graceful shutdown budget; longer ones may be cancelled. The 120-second Docker grace period leaves cleanup headroom. The readiness endpoint returns 503 while draining. No in-container restart loop or signal suppression is used. Startup and shutdown logs report non-secret configuration and signal reason; missing, short or identical credentials still cause startup failure. Exit 137 without OOM during a redeployment is consistent with Docker forcibly stopping a process after its grace period; inspect the Swarm task history to establish the trigger.
 
 ### FCC integration
 
@@ -73,6 +91,7 @@ Use a reachable FCC address. Paperclip's existing managed connection/relay remai
 | RATE_LIMIT_BACKOFF_SECONDS | 15 (doubles, up to 120 unless Retry-After is longer) |
 | RATE_LIMIT_QUEUE_TIMEOUT | 300 seconds admission/retry budget |
 | RATE_LIMIT_READ_TIMEOUT | 600 seconds upstream idle read timeout |
+| RATE_LIMIT_SHUTDOWN_TIMEOUT | 90 seconds (1–90; Docker stop grace must exceed it) |
 | RATE_LIMIT_MAX_PENDING | 32 (includes active request) |
 | HOST / PORT | 127.0.0.1 / 8000 (Docker HOST=0.0.0.0) |
 

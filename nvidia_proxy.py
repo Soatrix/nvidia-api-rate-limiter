@@ -5,7 +5,10 @@ import json
 import logging
 import math
 import os
+import signal
 import time
+
+import uvicorn
 from collections import deque
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -22,7 +25,10 @@ PATHS = {("/v1/models", "GET"), ("/v1/chat/completions", "POST")}
 
 
 def number(name, default, minimum, maximum, kind=float):
-    value = kind(os.getenv(name, str(default)))
+    try:
+        value = kind(os.getenv(name, str(default)))
+    except (ValueError, OverflowError):
+        raise ValueError(f"{name} must be numeric") from None
     if not math.isfinite(value) or not minimum <= value <= maximum:
         raise ValueError(f"{name} must be between {minimum} and {maximum}")
     return value
@@ -48,8 +54,12 @@ class Config:
     def from_env(cls):
         key = os.getenv("NVIDIA_NIM_API_KEY", "").strip()
         token = os.getenv("RATE_LIMIT_PROXY_TOKEN", "").strip()
-        if not key or len(token) < 32 or token == key:
-            raise ValueError("Set NVIDIA_NIM_API_KEY and a distinct RATE_LIMIT_PROXY_TOKEN (32+ characters)")
+        if not key:
+            raise ValueError("NVIDIA_NIM_API_KEY is missing")
+        if len(token) < 32:
+            raise ValueError("RATE_LIMIT_PROXY_TOKEN must contain at least 32 characters")
+        if token == key:
+            raise ValueError("RATE_LIMIT_PROXY_TOKEN must differ from NVIDIA_NIM_API_KEY")
         if not key.isascii() or not token.isascii() or any(c.isspace() for c in key + token):
             raise ValueError("Credentials must be ASCII without whitespace")
         return cls(key, token,
@@ -61,6 +71,10 @@ class Config:
                    queue_timeout=number("RATE_LIMIT_QUEUE_TIMEOUT", 300, 1, 3600),
                    read_timeout=number("RATE_LIMIT_READ_TIMEOUT", 600, 1, 3600),
                    max_pending=number("RATE_LIMIT_MAX_PENDING", 32, 1, 128, int))
+
+
+class DrainingError(Exception):
+    """Admission closed for graceful service shutdown."""
 
 
 class Gate:
@@ -78,6 +92,7 @@ class Gate:
         self.next_send = 0.0
         self.cooldown = time.monotonic() + config.startup_holdout
         self.active = 0
+        self.draining = False
         self.peak_active = 0
         self.peak_rpm = 0
         self.admissions = 0
@@ -93,6 +108,10 @@ class Gate:
         self.changed = asyncio.Event()
         previous.set()
 
+    def begin_shutdown(self):
+        self.draining = True
+        self.notify()
+
     def trim(self, now):
         while self.starts and self.starts[0] <= now - self.config.window:
             self.starts.popleft()
@@ -104,6 +123,8 @@ class Gate:
         self.notify()
         try:
             while True:
+                if self.draining:
+                    raise DrainingError
                 now = time.monotonic()
                 if now >= deadline:
                     raise TimeoutError("admission deadline")
@@ -159,6 +180,7 @@ class Gate:
             "limit": self.config.rpm,
             "peak_rpm": self.peak_rpm,
             "active": self.active,
+            "draining": self.draining,
             "max_concurrency": self.config.max_concurrency,
             "peak_active": self.peak_active,
             "queued": len(self.waiters),
@@ -215,8 +237,20 @@ class Proxy:
         self.client = client
         self.gate = Gate(config) if config else None
         self.pending = 0
+        self.draining = False
         self.stats = dict(attempts=0, upstream_429=0, retries=0, completed=0,
                           failed=0, queue_rejected=0, disconnected=0)
+
+    def begin_shutdown(self, sig=None):
+        if self.draining:
+            return
+        self.draining = True
+        if self.gate:
+            self.gate.begin_shutdown()
+        reason = signal.Signals(sig).name if sig is not None else "lifespan"
+        log.info("Drain started reason=%s pending=%s active=%s queued=%s", reason,
+                 self.pending, self.gate.active if self.gate else 0,
+                 len(self.gate.waiters) if self.gate else 0)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
@@ -226,18 +260,29 @@ class Proxy:
                     try:
                         self.config = self.config or Config.from_env()
                         self.gate = self.gate or Gate(self.config)
+                        if self.draining:
+                            self.gate.begin_shutdown()
                         self.client = self.client or httpx.AsyncClient(
                             timeout=httpx.Timeout(30, read=self.config.read_timeout),
                             limits=httpx.Limits(max_connections=self.config.max_concurrency,
                                                 max_keepalive_connections=self.config.max_concurrency),
                             follow_redirects=False, trust_env=False)
-                    except Exception as exc:
+                    except ValueError as exc:
                         await send({"type": "lifespan.startup.failed", "message": str(exc)})
                         return
+                    except Exception as exc:
+                        await send({"type": "lifespan.startup.failed", "message": f"Startup failed: {type(exc).__name__}"})
+                        return
+                    log.info("Limiter ready rpm=%s concurrency=%s max_pending=%s queue_timeout=%ss read_timeout=%ss startup_cooldown=%ss",
+                             self.config.rpm, self.config.max_concurrency, self.config.max_pending,
+                             self.config.queue_timeout, self.config.read_timeout, self.config.startup_holdout)
                     await send({"type": "lifespan.startup.complete"})
                 elif event["type"] == "lifespan.shutdown":
+                    self.begin_shutdown()
                     if self.client:
                         await self.client.aclose()
+                    log.info("Limiter shutdown complete active=%s pending=%s",
+                             self.gate.active if self.gate else 0, self.pending)
                     await send({"type": "lifespan.shutdown.complete"})
                     return
         if scope["type"] != "http":
@@ -250,8 +295,8 @@ class Proxy:
                                headers=headers)(scope, receive, send)
 
         if path == "/health" and method == "GET":
-            await JSONResponse({"status": "healthy"} if self.client else {"status": "starting"},
-                               status_code=200 if self.client else 503)(scope, receive, send)
+            status = "draining" if self.draining else "healthy" if self.client else "starting"
+            await JSONResponse({"status": status}, status_code=200 if status == "healthy" else 503)(scope, receive, send)
             return
         if path == "/" and method == "GET":
             await HTMLResponse(DASHBOARD, headers={"Cache-Control": "no-store",
@@ -270,6 +315,10 @@ class Proxy:
             return
         if (path, method) not in PATHS:
             await reply(404, "Unsupported NVIDIA endpoint")
+            return
+        if self.draining:
+            self.stats["queue_rejected"] += 1
+            await reply(503, "Proxy draining for shutdown", {"Retry-After": "15"})
             return
         if self.pending >= self.config.max_pending:
             self.stats["queue_rejected"] += 1
@@ -306,6 +355,10 @@ class Proxy:
                 for attempt in range(1, self.config.attempts + 1):
                     try:
                         admitted_at = await self.gate.reserve(deadline)
+                    except DrainingError:
+                        self.stats["queue_rejected"] += 1
+                        await reply(503, "Proxy draining for shutdown", {"Retry-After": "15"})
+                        return
                     except TimeoutError:
                         if last_429:
                             self.stats["failed"] += 1
@@ -379,10 +432,26 @@ class Proxy:
             self.pending -= 1
 
 
+class DrainingServer(uvicorn.Server):
+    """Keep Uvicorn's signal lifecycle, closing admission before it drains."""
+    def handle_exit(self, sig, frame):
+        self.config.app.begin_shutdown(sig)
+        super().handle_exit(sig, frame)
+
+
 app = Proxy()
 
+
+def main():
+    timeout = number("RATE_LIMIT_SHUTDOWN_TIMEOUT", 90, 1, 90, int)
+    server = DrainingServer(uvicorn.Config(
+        app, host=os.getenv("HOST", "127.0.0.1"),
+        port=number("PORT", 8000, 1, 65535, int), workers=1,
+        lifespan="on", access_log=False, timeout_graceful_shutdown=timeout))
+    server.run()
+    if not server.started:
+        raise SystemExit(3)
+
+
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host=os.getenv("HOST", "127.0.0.1"),
-                port=number("PORT", 8000, 1, 65535, int), workers=1,
-                lifespan="on", access_log=False)
+    main()

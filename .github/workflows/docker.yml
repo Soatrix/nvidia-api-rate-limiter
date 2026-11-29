@@ -21,11 +21,36 @@ jobs:
           docker run -d --name limiter -e NVIDIA_NIM_API_KEY=test-upstream -e RATE_LIMIT_PROXY_TOKEN=0123456789abcdef0123456789abcdef -e RATE_LIMIT_RPM=35 -e RATE_LIMIT_MAX_CONCURRENCY=4 nvidia-limiter:test
           trap 'docker rm -f limiter' EXIT
           for i in $(seq 1 20); do
-            if docker exec limiter python -c "import json,urllib.request; r=urllib.request.Request('http://127.0.0.1:8000/stats',headers={'Authorization':'Bearer 0123456789abcdef0123456789abcdef'}); s=json.load(urllib.request.urlopen(r,timeout=4)); assert s['max_concurrency']==4 and s['limit']==35 and s['active']==0"; then exit 0; fi
+            if docker exec limiter python -c "import json,urllib.request; r=urllib.request.Request('http://127.0.0.1:8000/stats',headers={'Authorization':'Bearer 0123456789abcdef0123456789abcdef'}); s=json.load(urllib.request.urlopen(r,timeout=4)); assert s['max_concurrency']==4 and s['limit']==35 and s['active']==0 and not s['draining']"; then exit 0; fi
             sleep 1
           done
           docker logs limiter
           exit 1
+      - name: Validate Compose deployment settings
+        run: |
+          NVIDIA_NIM_API_KEY=test-upstream RATE_LIMIT_PROXY_TOKEN=0123456789abcdef0123456789abcdef docker compose config --format json | python -c 'import json,sys; s=json.load(sys.stdin)["services"]["nvidia-limiter"]; assert s["deploy"]["update_config"]["order"]=="stop-first"; assert s["deploy"]["rollback_config"]["order"]=="stop-first"; assert s["deploy"]["replicas"]==1; assert s["stop_signal"]=="SIGTERM"'
+      - name: Container SIGTERM and invalid startup
+        run: |
+          set -eu
+          docker run -d --name shutdown-test -e NVIDIA_NIM_API_KEY=test-upstream -e RATE_LIMIT_PROXY_TOKEN=0123456789abcdef0123456789abcdef nvidia-limiter:test
+          trap 'docker rm -f shutdown-test >/dev/null 2>&1 || true' EXIT
+          ready=0
+          for i in $(seq 1 20); do
+            if docker exec shutdown-test python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=4).close()"; then ready=1; break; fi
+            sleep 1
+          done
+          test "$ready" = 1
+          docker stop --time 120 shutdown-test
+          code="$(docker inspect -f '{{.State.ExitCode}}' shutdown-test)"
+          case "$code" in 0|143) ;; *) docker logs shutdown-test; exit 1;; esac
+          docker logs shutdown-test 2>&1 | grep -F 'Drain started reason=SIGTERM'
+          docker logs shutdown-test 2>&1 | grep -F 'Limiter shutdown complete'
+          set +e
+          output="$(docker run --rm nvidia-limiter:test 2>&1)"
+          code=$?
+          set -e
+          test "$code" = 3
+          printf '%s\n' "$output" | grep -F 'NVIDIA_NIM_API_KEY is missing'
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: test
