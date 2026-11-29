@@ -5,7 +5,10 @@ import json
 import logging
 import math
 import os
+import signal
 import time
+
+import uvicorn
 from collections import deque
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -22,7 +25,10 @@ PATHS = {("/v1/models", "GET"), ("/v1/chat/completions", "POST")}
 
 
 def number(name, default, minimum, maximum, kind=float):
-    value = kind(os.getenv(name, str(default)))
+    try:
+        value = kind(os.getenv(name, str(default)))
+    except (ValueError, OverflowError):
+        raise ValueError(f"{name} must be numeric") from None
     if not math.isfinite(value) or not minimum <= value <= maximum:
         raise ValueError(f"{name} must be between {minimum} and {maximum}")
     return value
@@ -34,7 +40,8 @@ class Config:
     token: str
     rpm: int = 25
     window: float = 60
-    holdout: float = 1.67
+    holdout: float = 0
+    max_concurrency: int = 1
     attempts: int = 3
     backoff: float = 15
     queue_timeout: float = 300
@@ -47,13 +54,18 @@ class Config:
     def from_env(cls):
         key = os.getenv("NVIDIA_NIM_API_KEY", "").strip()
         token = os.getenv("RATE_LIMIT_PROXY_TOKEN", "").strip()
-        if not key or len(token) < 32 or token == key:
-            raise ValueError("Set NVIDIA_NIM_API_KEY and a distinct RATE_LIMIT_PROXY_TOKEN (32+ characters)")
+        if not key:
+            raise ValueError("NVIDIA_NIM_API_KEY is missing")
+        if len(token) < 32:
+            raise ValueError("RATE_LIMIT_PROXY_TOKEN must contain at least 32 characters")
+        if token == key:
+            raise ValueError("RATE_LIMIT_PROXY_TOKEN must differ from NVIDIA_NIM_API_KEY")
         if not key.isascii() or not token.isascii() or any(c.isspace() for c in key + token):
             raise ValueError("Credentials must be ASCII without whitespace")
         return cls(key, token,
                    rpm=number("RATE_LIMIT_RPM", 25, 1, 40, int),
-                   holdout=number("RATE_LIMIT_HOLDOUT", 1.67, 0, 60),
+                   holdout=number("RATE_LIMIT_HOLDOUT", 0, 0, 60),
+                   max_concurrency=number("RATE_LIMIT_MAX_CONCURRENCY", 1, 1, 16, int),
                    attempts=number("RATE_LIMIT_MAX_ATTEMPTS", 3, 1, 5, int),
                    backoff=number("RATE_LIMIT_BACKOFF_SECONDS", 15, 1, 120),
                    queue_timeout=number("RATE_LIMIT_QUEUE_TIMEOUT", 300, 1, 3600),
@@ -61,37 +73,126 @@ class Config:
                    max_pending=number("RATE_LIMIT_MAX_PENDING", 32, 1, 128, int))
 
 
+class DrainingError(Exception):
+    """Admission closed for graceful service shutdown."""
+
+
 class Gate:
-    """One FIFO lock covers admission, every attempt and the full response stream."""
+    """Single-event-loop FIFO admission, shared by every model and retry.
+
+    State transitions contain no await: checking capacity, reserving the RPM
+    timestamp and incrementing active are atomic in this one worker.
+    An admission slot remains held until the attempt's stream closes.
+    """
     def __init__(self, config):
         self.config = config
-        self.lock = asyncio.Lock()
         self.starts = deque()
+        self.waiters = deque()
+        self.changed = asyncio.Event()
         self.next_send = 0.0
-        self.completed = 0.0
         self.cooldown = time.monotonic() + config.startup_holdout
+        self.active = 0
+        self.draining = False
+        self.peak_active = 0
+        self.peak_rpm = 0
+        self.admissions = 0
+        self.queue_wait_total = 0.0
+        self.queue_wait_max = 0.0
+        self.finished_attempts = 0
+        self.duration_total = 0.0
+        self.duration_max = 0.0
+
+    def notify(self):
+        # Existing waiters hold the old event; future waiters get a fresh one.
+        previous = self.changed
+        self.changed = asyncio.Event()
+        previous.set()
+
+    def begin_shutdown(self):
+        self.draining = True
+        self.notify()
 
     def trim(self, now):
         while self.starts and self.starts[0] <= now - self.config.window:
             self.starts.popleft()
 
     async def reserve(self, deadline):
-        # Called only while holding the lock. No await between recording and returning.
-        while True:
-            now = time.monotonic()
-            self.trim(now)
-            limit = self.starts[0] + self.config.window if len(self.starts) >= self.config.rpm else 0
-            ready = max(limit, self.next_send, self.completed + self.config.holdout, self.cooldown)
-            if max(ready, now) >= deadline:
-                raise TimeoutError("admission deadline")
-            if ready <= now:
-                self.starts.append(now)
-                self.next_send = now + self.config.window / self.config.rpm
-                return
-            await asyncio.sleep(ready - now)
+        ticket = object()
+        queued_at = time.monotonic()
+        self.waiters.append(ticket)
+        self.notify()
+        try:
+            while True:
+                if self.draining:
+                    raise DrainingError
+                now = time.monotonic()
+                if now >= deadline:
+                    raise TimeoutError("admission deadline")
+                self.trim(now)
+                limit = self.starts[0] + self.config.window if len(self.starts) >= self.config.rpm else 0
+                ready = max(limit, self.next_send, self.cooldown)
+                head = self.waiters[0] is ticket
+                capacity = self.active < self.config.max_concurrency
+                if head and capacity and ready <= now:
+                    self.waiters.popleft()
+                    self.starts.append(now)
+                    self.next_send = now + max(self.config.window / self.config.rpm, self.config.holdout)
+                    self.active += 1
+                    self.peak_active = max(self.peak_active, self.active)
+                    self.peak_rpm = max(self.peak_rpm, len(self.starts))
+                    self.admissions += 1
+                    waited = now - queued_at
+                    self.queue_wait_total += waited
+                    self.queue_wait_max = max(self.queue_wait_max, waited)
+                    self.notify()
+                    return now
+                # No slot reserved while sleeping. A 429, release, or cancelled
+                # waiter wakes us to recheck the *current* global state.
+                event = self.changed
+                wake = min(deadline, ready) if head and capacity else deadline
+                try:
+                    async with asyncio.timeout(max(0, wake - now)):
+                        await event.wait()
+                except TimeoutError:
+                    pass
+        finally:
+            if ticket in self.waiters:
+                self.waiters.remove(ticket)
+                self.notify()
+
+    def release(self, started_at):
+        self.active -= 1
+        elapsed = time.monotonic() - started_at
+        self.finished_attempts += 1
+        self.duration_total += elapsed
+        self.duration_max = max(self.duration_max, elapsed)
+        self.notify()
 
     def defer(self, seconds):
         self.cooldown = max(self.cooldown, time.monotonic() + seconds)
+        self.notify()
+
+    def snapshot(self):
+        now = time.monotonic()
+        self.trim(now)
+        return {
+            "rpm": len(self.starts),
+            "limit": self.config.rpm,
+            "peak_rpm": self.peak_rpm,
+            "active": self.active,
+            "draining": self.draining,
+            "max_concurrency": self.config.max_concurrency,
+            "peak_active": self.peak_active,
+            "queued": len(self.waiters),
+            "cooldown_seconds": max(0, math.ceil(self.cooldown - now)),
+            "min_send_spacing_seconds": round(max(self.config.window / self.config.rpm, self.config.holdout), 3),
+            "admissions": self.admissions,
+            "finished_attempts": self.finished_attempts,
+            "avg_queue_wait_seconds": round(self.queue_wait_total / max(1, self.admissions), 3),
+            "max_queue_wait_seconds": round(self.queue_wait_max, 3),
+            "avg_upstream_duration_seconds": round(self.duration_total / max(1, self.finished_attempts), 3),
+            "max_upstream_duration_seconds": round(self.duration_max, 3),
+        }
 
 
 def retry_delay(headers, attempt, base):
@@ -136,8 +237,20 @@ class Proxy:
         self.client = client
         self.gate = Gate(config) if config else None
         self.pending = 0
+        self.draining = False
         self.stats = dict(attempts=0, upstream_429=0, retries=0, completed=0,
                           failed=0, queue_rejected=0, disconnected=0)
+
+    def begin_shutdown(self, sig=None):
+        if self.draining:
+            return
+        self.draining = True
+        if self.gate:
+            self.gate.begin_shutdown()
+        reason = signal.Signals(sig).name if sig is not None else "lifespan"
+        log.info("Drain started reason=%s pending=%s active=%s queued=%s", reason,
+                 self.pending, self.gate.active if self.gate else 0,
+                 len(self.gate.waiters) if self.gate else 0)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
@@ -147,16 +260,29 @@ class Proxy:
                     try:
                         self.config = self.config or Config.from_env()
                         self.gate = self.gate or Gate(self.config)
+                        if self.draining:
+                            self.gate.begin_shutdown()
                         self.client = self.client or httpx.AsyncClient(
                             timeout=httpx.Timeout(30, read=self.config.read_timeout),
+                            limits=httpx.Limits(max_connections=self.config.max_concurrency,
+                                                max_keepalive_connections=self.config.max_concurrency),
                             follow_redirects=False, trust_env=False)
-                    except Exception as exc:
+                    except ValueError as exc:
                         await send({"type": "lifespan.startup.failed", "message": str(exc)})
                         return
+                    except Exception as exc:
+                        await send({"type": "lifespan.startup.failed", "message": f"Startup failed: {type(exc).__name__}"})
+                        return
+                    log.info("Limiter ready rpm=%s concurrency=%s max_pending=%s queue_timeout=%ss read_timeout=%ss startup_cooldown=%ss",
+                             self.config.rpm, self.config.max_concurrency, self.config.max_pending,
+                             self.config.queue_timeout, self.config.read_timeout, self.config.startup_holdout)
                     await send({"type": "lifespan.startup.complete"})
                 elif event["type"] == "lifespan.shutdown":
+                    self.begin_shutdown()
                     if self.client:
                         await self.client.aclose()
+                    log.info("Limiter shutdown complete active=%s pending=%s",
+                             self.gate.active if self.gate else 0, self.pending)
                     await send({"type": "lifespan.shutdown.complete"})
                     return
         if scope["type"] != "http":
@@ -169,8 +295,8 @@ class Proxy:
                                headers=headers)(scope, receive, send)
 
         if path == "/health" and method == "GET":
-            await JSONResponse({"status": "healthy"} if self.client else {"status": "starting"},
-                               status_code=200 if self.client else 503)(scope, receive, send)
+            status = "draining" if self.draining else "healthy" if self.client else "starting"
+            await JSONResponse({"status": status}, status_code=200 if status == "healthy" else 503)(scope, receive, send)
             return
         if path == "/" and method == "GET":
             await HTMLResponse(DASHBOARD, headers={"Cache-Control": "no-store",
@@ -184,16 +310,15 @@ class Proxy:
             await reply(401, "Invalid proxy token")
             return
         if path == "/stats" and method == "GET":
-            now = time.monotonic()
-            self.gate.trim(now)
-            await JSONResponse({**self.stats, "rpm": len(self.gate.starts),
-                "limit": self.config.rpm, "pending": self.pending,
-                "active": int(self.gate.lock.locked()),
-                "cooldown_seconds": max(0, math.ceil(self.gate.cooldown - now))},
+            await JSONResponse({**self.stats, **self.gate.snapshot(), "pending": self.pending},
                 headers={"Cache-Control": "no-store"})(scope, receive, send)
             return
         if (path, method) not in PATHS:
             await reply(404, "Unsupported NVIDIA endpoint")
+            return
+        if self.draining:
+            self.stats["queue_rejected"] += 1
+            await reply(503, "Proxy draining for shutdown", {"Retry-After": "15"})
             return
         if self.pending >= self.config.max_pending:
             self.stats["queue_rejected"] += 1
@@ -221,42 +346,50 @@ class Proxy:
             async def forward():
                 nonlocal started
                 deadline = time.monotonic() + self.config.queue_timeout
-                try:
-                    async with asyncio.timeout_at(deadline):
-                        await self.gate.lock.acquire()
-                except TimeoutError:
-                    self.stats["queue_rejected"] += 1
-                    await reply(503, "Proxy queue timeout", {"Retry-After": "15"})
-                    return
-                try:
-                    headers = {"Authorization": "Bearer " + self.config.api_key,
-                               "Accept-Encoding": "identity",
-                               "Accept": request.headers.get("accept", "*/*")}
-                    if body:
-                        headers["Content-Type"] = request.headers.get("content-type", "application/json")
-                    for attempt in range(1, self.config.attempts + 1):
-                        try:
-                            await self.gate.reserve(deadline)
-                        except TimeoutError:
+                last_429 = False
+                headers = {"Authorization": "Bearer " + self.config.api_key,
+                           "Accept-Encoding": "identity",
+                           "Accept": request.headers.get("accept", "*/*")}
+                if body:
+                    headers["Content-Type"] = request.headers.get("content-type", "application/json")
+                for attempt in range(1, self.config.attempts + 1):
+                    try:
+                        admitted_at = await self.gate.reserve(deadline)
+                    except DrainingError:
+                        self.stats["queue_rejected"] += 1
+                        await reply(503, "Proxy draining for shutdown", {"Retry-After": "15"})
+                        return
+                    except TimeoutError:
+                        if last_429:
+                            self.stats["failed"] += 1
+                            remaining = max(1, math.ceil(self.gate.cooldown - time.monotonic()))
+                            await reply(429, "NVIDIA rate limited the request; retry admission budget exhausted",
+                                        {"Retry-After": str(remaining)})
+                        else:
                             self.stats["queue_rejected"] += 1
-                            await reply(503, "Proxy pacing wait exceeded", {"Retry-After": "15"})
-                            return
+                            await reply(503, "Proxy queue timeout", {"Retry-After": "15"})
+                        return
+                    try:
                         self.stats["attempts"] += 1
                         if attempt > 1:
                             self.stats["retries"] += 1
-                        log.info("NVIDIA send attempt=%s rpm=%s/%s path=%s", attempt,
-                                 len(self.gate.starts), self.config.rpm, path)
-                        # No payload rewriting, implicit retries, redirects, or caller-selected host.
+                        log.info("NVIDIA send attempt=%s rpm=%s/%s active=%s/%s queued=%s path=%s",
+                                 attempt, len(self.gate.starts), self.config.rpm,
+                                 self.gate.active, self.config.max_concurrency, len(self.gate.waiters), path)
+                        # No await between reservation and starting this attempt.
+                        # The global admission gate is not held across network I/O.
                         async with self.client.stream(method, UPSTREAM + path,
                                 params=request.query_params.multi_items(), headers=headers,
                                 content=bytes(body)) as upstream:
                             delay = None
                             if upstream.status_code == 429:
                                 self.stats["upstream_429"] += 1
+                                last_429 = True
                                 delay = retry_delay(upstream.headers, attempt, self.config.backoff)
                                 self.gate.defer(delay)
                                 log.warning("NVIDIA 429; shared cooldown %.1fs", delay)
-                                if attempt < self.config.attempts and time.monotonic() + delay < deadline:
+                                if attempt < self.config.attempts and self.gate.cooldown < deadline:
+                                    # Release slot in finally; retry joins FIFO queue.
                                     continue
                             await send({"type": "http.response.start", "status": upstream.status_code,
                                         "headers": response_headers(upstream, delay)})
@@ -266,17 +399,17 @@ class Proxy:
                             await send({"type": "http.response.body", "body": b"", "more_body": False})
                             self.stats["completed" if upstream.is_success else "failed"] += 1
                             return
-                except (httpx.HTTPError, TimeoutError) as exc:
-                    self.stats["failed"] += 1
-                    log.warning("NVIDIA transport failure: %s", type(exc).__name__)
-                    if started:
-                        # Never replay a partial stream or disguise a truncated response as success.
-                        raise
-                    await reply(504 if isinstance(exc, (httpx.TimeoutException, TimeoutError)) else 502,
-                                "NVIDIA transport failure")
-                finally:
-                    self.gate.completed = time.monotonic()
-                    self.gate.lock.release()
+                    except (httpx.HTTPError, TimeoutError) as exc:
+                        self.stats["failed"] += 1
+                        log.warning("NVIDIA transport failure: %s", type(exc).__name__)
+                        if started:
+                            # Never replay a partial stream or disguise a truncated response as success.
+                            raise
+                        await reply(504 if isinstance(exc, (httpx.TimeoutException, TimeoutError)) else 502,
+                                    "NVIDIA transport failure")
+                        return
+                    finally:
+                        self.gate.release(admitted_at)
 
             async def watch_disconnect():
                 while (await receive())["type"] != "http.disconnect":
@@ -299,10 +432,26 @@ class Proxy:
             self.pending -= 1
 
 
+class DrainingServer(uvicorn.Server):
+    """Keep Uvicorn's signal lifecycle, closing admission before it drains."""
+    def handle_exit(self, sig, frame):
+        self.config.app.begin_shutdown(sig)
+        super().handle_exit(sig, frame)
+
+
 app = Proxy()
 
+
+def main():
+    timeout = number("RATE_LIMIT_SHUTDOWN_TIMEOUT", 90, 1, 90, int)
+    server = DrainingServer(uvicorn.Config(
+        app, host=os.getenv("HOST", "127.0.0.1"),
+        port=number("PORT", 8000, 1, 65535, int), workers=1,
+        lifespan="on", access_log=False, timeout_graceful_shutdown=timeout))
+    server.run()
+    if not server.started:
+        raise SystemExit(3)
+
+
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host=os.getenv("HOST", "127.0.0.1"),
-                port=number("PORT", 8000, 1, 65535, int), workers=1,
-                lifespan="on", access_log=False)
+    main()

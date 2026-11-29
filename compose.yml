@@ -2,13 +2,31 @@ services:
   nvidia-limiter:
     build: .
     restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 120s
+    deploy:
+      replicas: 1
+      update_config:
+        parallelism: 1
+        order: stop-first
+        monitor: 60s
+        failure_action: pause
+      rollback_config:
+        parallelism: 1
+        order: stop-first
+        monitor: 60s
     environment:
       NVIDIA_NIM_API_KEY: ${NVIDIA_NIM_API_KEY:?Set the NVIDIA key}
       RATE_LIMIT_PROXY_TOKEN: ${RATE_LIMIT_PROXY_TOKEN:?Set a separate proxy token}
       RATE_LIMIT_RPM: ${RATE_LIMIT_RPM:-25}
+      RATE_LIMIT_MAX_CONCURRENCY: ${RATE_LIMIT_MAX_CONCURRENCY:-1}
+      RATE_LIMIT_MAX_PENDING: ${RATE_LIMIT_MAX_PENDING:-32}
+      RATE_LIMIT_HOLDOUT: ${RATE_LIMIT_HOLDOUT:-0}
+      RATE_LIMIT_BACKOFF_SECONDS: ${RATE_LIMIT_BACKOFF_SECONDS:-15}
       RATE_LIMIT_MAX_ATTEMPTS: ${RATE_LIMIT_MAX_ATTEMPTS:-3}
       RATE_LIMIT_QUEUE_TIMEOUT: ${RATE_LIMIT_QUEUE_TIMEOUT:-300}
       RATE_LIMIT_READ_TIMEOUT: ${RATE_LIMIT_READ_TIMEOUT:-600}
+      RATE_LIMIT_SHUTDOWN_TIMEOUT: ${RATE_LIMIT_SHUTDOWN_TIMEOUT:-90}
     expose:
       - "8000"
     # No published ports. FCC must share this network.
