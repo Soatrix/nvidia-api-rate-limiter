@@ -18,10 +18,10 @@ jobs:
       - run: docker build -t nvidia-limiter:test .
       - name: Container startup smoke test
         run: |
-          docker run -d --name limiter -e NVIDIA_NIM_API_KEY=test-upstream -e RATE_LIMIT_PROXY_TOKEN=0123456789abcdef0123456789abcdef nvidia-limiter:test
+          docker run -d --name limiter -e NVIDIA_NIM_API_KEY=test-upstream -e RATE_LIMIT_PROXY_TOKEN=0123456789abcdef0123456789abcdef -e RATE_LIMIT_RPM=35 -e RATE_LIMIT_MAX_CONCURRENCY=4 nvidia-limiter:test
           trap 'docker rm -f limiter' EXIT
           for i in $(seq 1 20); do
-            if docker exec limiter python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health').close()"; then exit 0; fi
+            if docker exec limiter python -c "import json,urllib.request; r=urllib.request.Request('http://127.0.0.1:8000/stats',headers={'Authorization':'Bearer 0123456789abcdef0123456789abcdef'}); s=json.load(urllib.request.urlopen(r,timeout=4)); assert s['max_concurrency']==4 and s['limit']==35 and s['active']==0"; then exit 0; fi
             sleep 1
           done
           docker logs limiter
