@@ -112,7 +112,7 @@ def retry_delay(headers, attempt, base):
 
 def response_headers(upstream, delay=None):
     excluded = HOP | {s.strip().lower() for s in upstream.headers.get("connection", "").split(",")}
-    headers = [(k, v) for k, v in upstream.headers.raw if k.decode("ascii").lower() not in excluded]
+    headers = [(k.lower(), v) for k, v in upstream.headers.raw if k.decode("ascii").lower() not in excluded]
     if delay is not None:
         headers = [(k, v) for k, v in headers if k.lower() != b"retry-after"]
         headers.append((b"retry-after", str(math.ceil(delay)).encode("ascii")))
