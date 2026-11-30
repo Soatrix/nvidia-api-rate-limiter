@@ -8,6 +8,14 @@ import httpx
 from nvidia_proxy import Config, Gate, Proxy
 
 
+class Chunks(httpx.AsyncByteStream):
+    def __init__(self, data):
+        self.data = data
+
+    async def __aiter__(self):
+        yield self.data
+
+
 class AdaptiveTests(unittest.IsolatedAsyncioTestCase):
     def config(self, **kwargs):
         return replace(Config("real-key", "local-token", rpm=35,
@@ -85,8 +93,8 @@ class AdaptiveTests(unittest.IsolatedAsyncioTestCase):
         async def upstream(request):
             calls.append(request.content)
             if len(calls) == 1:
-                return httpx.Response(429, headers={"Retry-After": ".005"}, content=b"limited")
-            return httpx.Response(200, content=b"ok")
+                return httpx.Response(429, headers={"Retry-After": ".005"}, stream=Chunks(b"limited"))
+            return httpx.Response(200, stream=Chunks(b"ok"))
         async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
             proxy = Proxy(config, client)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy),
