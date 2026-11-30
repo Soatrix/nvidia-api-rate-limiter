@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import time
 
@@ -49,6 +50,10 @@ class Config:
     max_pending: int = 32
     max_body: int = 32 * 1024 * 1024
     startup_holdout: float = 60
+    adaptive_initial: int = 0  # zero preserves fixed concurrency
+    adaptive_min: int = 1
+    adaptive_interval: float = 60
+    adaptive_successes: int = 10
 
     @classmethod
     def from_env(cls):
@@ -62,7 +67,7 @@ class Config:
             raise ValueError("RATE_LIMIT_PROXY_TOKEN must differ from NVIDIA_NIM_API_KEY")
         if not key.isascii() or not token.isascii() or any(c.isspace() for c in key + token):
             raise ValueError("Credentials must be ASCII without whitespace")
-        return cls(key, token,
+        config = cls(key, token,
                    rpm=number("RATE_LIMIT_RPM", 25, 1, 40, int),
                    holdout=number("RATE_LIMIT_HOLDOUT", 0, 0, 60),
                    max_concurrency=number("RATE_LIMIT_MAX_CONCURRENCY", 1, 1, 16, int),
@@ -70,7 +75,14 @@ class Config:
                    backoff=number("RATE_LIMIT_BACKOFF_SECONDS", 15, 1, 120),
                    queue_timeout=number("RATE_LIMIT_QUEUE_TIMEOUT", 300, 1, 3600),
                    read_timeout=number("RATE_LIMIT_READ_TIMEOUT", 600, 1, 3600),
-                   max_pending=number("RATE_LIMIT_MAX_PENDING", 32, 1, 128, int))
+                   max_pending=number("RATE_LIMIT_MAX_PENDING", 32, 1, 128, int),
+                   adaptive_initial=number("RATE_LIMIT_ADAPTIVE_INITIAL_CONCURRENCY", 0, 0, 16, int),
+                   adaptive_min=number("RATE_LIMIT_ADAPTIVE_MIN_CONCURRENCY", 1, 1, 16, int),
+                   adaptive_interval=number("RATE_LIMIT_ADAPTIVE_INTERVAL_SECONDS", 60, 10, 600),
+                   adaptive_successes=number("RATE_LIMIT_ADAPTIVE_SUCCESS_TARGET", 10, 1, 100, int))
+        if config.adaptive_initial and not config.adaptive_min <= config.adaptive_initial <= config.max_concurrency:
+            raise ValueError("Adaptive concurrency requires min <= initial <= max")
+        return config
 
 
 class DrainingError(Exception):
@@ -101,6 +113,13 @@ class Gate:
         self.finished_attempts = 0
         self.duration_total = 0.0
         self.duration_max = 0.0
+        self.effective_concurrency = config.adaptive_initial or config.max_concurrency
+        self.last_adjustment = time.monotonic()
+        self.last_pressure = 0.0
+        self.last_reduction = float('-inf')
+        self.success_streak = 0
+        self.adaptive_increases = 0
+        self.adaptive_decreases = 0
 
     def notify(self):
         # Existing waiters hold the old event; future waiters get a fresh one.
@@ -132,7 +151,7 @@ class Gate:
                 limit = self.starts[0] + self.config.window if len(self.starts) >= self.config.rpm else 0
                 ready = max(limit, self.next_send, self.cooldown)
                 head = self.waiters[0] is ticket
-                capacity = self.active < self.config.max_concurrency
+                capacity = self.active < self.concurrency_limit
                 if head and capacity and ready <= now:
                     self.waiters.popleft()
                     self.starts.append(now)
@@ -160,6 +179,54 @@ class Gate:
                 self.waiters.remove(ticket)
                 self.notify()
 
+    @property
+    def concurrency_limit(self):
+        return self.effective_concurrency if self.config.adaptive_initial else self.config.max_concurrency
+
+    def blocking_reason(self, now):
+        # Most immediate global admission constraint; not a cumulative timer.
+        if self.draining:
+            return 'draining'
+        if self.cooldown > now:
+            return 'cooldown'
+        if self.active >= self.concurrency_limit:
+            return 'concurrency'
+        if len(self.starts) >= self.config.rpm:
+            return 'rpm'
+        if self.next_send > now:
+            return 'pacing'
+        return None
+
+    def pressure(self):
+        # Unknown NVIDIA 429 scope: keep global cooldown and count all attempts.
+        # Reduce at most once per interval to avoid a cascade from in-flight calls.
+        now = time.monotonic()
+        self.last_pressure = now
+        self.success_streak = 0
+        if self.config.adaptive_initial and now - self.last_reduction >= self.config.adaptive_interval:
+            new = max(self.config.adaptive_min, self.effective_concurrency // 2)
+            if new < self.effective_concurrency:
+                self.effective_concurrency = new
+                self.last_adjustment = now
+                self.last_reduction = now
+                self.adaptive_decreases += 1
+                self.notify()
+
+    def success(self):
+        if not self.config.adaptive_initial:
+            return
+        self.success_streak += 1
+        now = time.monotonic()
+        if (self.waiters and self.effective_concurrency < self.config.max_concurrency
+                and self.success_streak >= self.config.adaptive_successes
+                and now >= self.cooldown
+                and now - max(self.last_pressure, self.last_adjustment) >= self.config.adaptive_interval):
+            self.effective_concurrency += 1
+            self.last_adjustment = now
+            self.success_streak = 0
+            self.adaptive_increases += 1
+            self.notify()
+
     def release(self, started_at):
         self.active -= 1
         elapsed = time.monotonic() - started_at
@@ -182,6 +249,11 @@ class Gate:
             "active": self.active,
             "draining": self.draining,
             "max_concurrency": self.config.max_concurrency,
+            "effective_concurrency": self.concurrency_limit,
+            "adaptive_enabled": bool(self.config.adaptive_initial),
+            "adaptive_increases": self.adaptive_increases,
+            "adaptive_decreases": self.adaptive_decreases,
+            "queue_blocked_by": self.blocking_reason(now) if self.waiters else None,
             "peak_active": self.peak_active,
             "queued": len(self.waiters),
             "cooldown_seconds": max(0, math.ceil(self.cooldown - now)),
@@ -239,7 +311,39 @@ class Proxy:
         self.pending = 0
         self.draining = False
         self.stats = dict(attempts=0, upstream_429=0, retries=0, completed=0,
-                          failed=0, queue_rejected=0, disconnected=0)
+                          failed=0, queue_rejected=0, disconnected=0,
+                          disconnected_reading_body=0, disconnected_queued=0,
+                          disconnected_upstream=0, disconnected_streaming=0)
+        self.models = {}
+
+    def model_metrics(self, path, body):
+        # Bounded, authenticated operational metadata only; never log request bodies.
+        label = '__models__' if path == '/v1/models' else '__unknown__'
+        if path == '/v1/chat/completions':
+            try:
+                parsed = json.loads(body)
+                model = parsed.get('model') if isinstance(parsed, dict) else None
+                if isinstance(model, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}', model):
+                    label = model
+            except (ValueError, UnicodeError, RecursionError):
+                pass
+        if label not in self.models and len(self.models) >= 32:
+            label = '__other__'
+        return self.models.setdefault(label, dict(requests=0, attempts=0, retries=0,
+            upstream_429=0, completed=0, failed=0, disconnected=0, queue_rejected=0,
+            queue_wait_total=0.0, queue_wait_max=0.0, upstream_total=0.0,
+            upstream_max=0.0, finished_attempts=0, headers_total=0.0, headers_count=0))
+
+    def model_snapshot(self):
+        result = {}
+        for name, m in self.models.items():
+            result[name] = {k: v for k, v in m.items() if not k.endswith('_total')}
+            result[name].update(avg_queue_wait_seconds=round(m['queue_wait_total']/max(1,m['attempts']),3),
+                max_queue_wait_seconds=round(m['queue_wait_max'],3),
+                avg_upstream_duration_seconds=round(m['upstream_total']/max(1,m['finished_attempts']),3),
+                max_upstream_duration_seconds=round(m['upstream_max'],3),
+                avg_upstream_headers_seconds=round(m['headers_total']/max(1,m['headers_count']),3))
+        return result
 
     def begin_shutdown(self, sig=None):
         if self.draining:
@@ -310,7 +414,7 @@ class Proxy:
             await reply(401, "Invalid proxy token")
             return
         if path == "/stats" and method == "GET":
-            await JSONResponse({**self.stats, **self.gate.snapshot(), "pending": self.pending},
+            await JSONResponse({**self.stats, **self.gate.snapshot(), "pending": self.pending, "by_model": self.model_snapshot()},
                 headers={"Cache-Control": "no-store"})(scope, receive, send)
             return
         if (path, method) not in PATHS:
@@ -327,6 +431,8 @@ class Proxy:
 
         self.pending += 1
         started = False
+        phase = 'reading_body'
+        metrics = None
         try:
             body = bytearray()
             try:
@@ -338,13 +444,18 @@ class Proxy:
                         body.extend(chunk)
             except ClientDisconnect:
                 self.stats["disconnected"] += 1
+                self.stats["disconnected_reading_body"] += 1
                 return
             except TimeoutError:
                 await reply(408, "Request body timeout")
                 return
 
+            metrics = self.model_metrics(path, body)
+            metrics['requests'] += 1
+            phase = 'queued'
+
             async def forward():
-                nonlocal started
+                nonlocal started, phase
                 deadline = time.monotonic() + self.config.queue_timeout
                 last_429 = False
                 headers = {"Authorization": "Bearer " + self.config.api_key,
@@ -353,26 +464,37 @@ class Proxy:
                 if body:
                     headers["Content-Type"] = request.headers.get("content-type", "application/json")
                 for attempt in range(1, self.config.attempts + 1):
+                    phase = 'queued'
+                    queued_at = time.monotonic()
                     try:
                         admitted_at = await self.gate.reserve(deadline)
                     except DrainingError:
                         self.stats["queue_rejected"] += 1
+                        metrics["queue_rejected"] += 1
                         await reply(503, "Proxy draining for shutdown", {"Retry-After": "15"})
                         return
                     except TimeoutError:
                         if last_429:
                             self.stats["failed"] += 1
+                            metrics["failed"] += 1
                             remaining = max(1, math.ceil(self.gate.cooldown - time.monotonic()))
                             await reply(429, "NVIDIA rate limited the request; retry admission budget exhausted",
                                         {"Retry-After": str(remaining)})
                         else:
                             self.stats["queue_rejected"] += 1
+                            metrics["queue_rejected"] += 1
                             await reply(503, "Proxy queue timeout", {"Retry-After": "15"})
                         return
                     try:
+                        phase = "upstream"
                         self.stats["attempts"] += 1
+                        metrics["attempts"] += 1
+                        waited = admitted_at - queued_at
+                        metrics["queue_wait_total"] += waited
+                        metrics["queue_wait_max"] = max(metrics["queue_wait_max"], waited)
                         if attempt > 1:
                             self.stats["retries"] += 1
+                            metrics["retries"] += 1
                         log.info("NVIDIA send attempt=%s rpm=%s/%s active=%s/%s queued=%s path=%s",
                                  attempt, len(self.gate.starts), self.config.rpm,
                                  self.gate.active, self.config.max_concurrency, len(self.gate.waiters), path)
@@ -381,9 +503,13 @@ class Proxy:
                         async with self.client.stream(method, UPSTREAM + path,
                                 params=request.query_params.multi_items(), headers=headers,
                                 content=bytes(body)) as upstream:
+                            metrics['headers_total'] += time.monotonic() - admitted_at
+                            metrics['headers_count'] += 1
                             delay = None
                             if upstream.status_code == 429:
                                 self.stats["upstream_429"] += 1
+                                metrics["upstream_429"] += 1
+                                self.gate.pressure()
                                 last_429 = True
                                 delay = retry_delay(upstream.headers, attempt, self.config.backoff)
                                 self.gate.defer(delay)
@@ -394,13 +520,19 @@ class Proxy:
                             await send({"type": "http.response.start", "status": upstream.status_code,
                                         "headers": response_headers(upstream, delay)})
                             started = True
+                            phase = 'streaming'
                             async for chunk in upstream.aiter_raw():
                                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
                             await send({"type": "http.response.body", "body": b"", "more_body": False})
-                            self.stats["completed" if upstream.is_success else "failed"] += 1
+                            outcome = "completed" if upstream.is_success else "failed"
+                            self.stats[outcome] += 1
+                            metrics[outcome] += 1
+                            if upstream.is_success:
+                                self.gate.success()
                             return
                     except (httpx.HTTPError, TimeoutError) as exc:
                         self.stats["failed"] += 1
+                        metrics["failed"] += 1
                         log.warning("NVIDIA transport failure: %s", type(exc).__name__)
                         if started:
                             # Never replay a partial stream or disguise a truncated response as success.
@@ -409,6 +541,10 @@ class Proxy:
                                     "NVIDIA transport failure")
                         return
                     finally:
+                        elapsed = time.monotonic() - admitted_at
+                        metrics['finished_attempts'] += 1
+                        metrics['upstream_total'] += elapsed
+                        metrics['upstream_max'] = max(metrics['upstream_max'], elapsed)
                         self.gate.release(admitted_at)
 
             async def watch_disconnect():
@@ -423,6 +559,8 @@ class Proxy:
                     await work
                 else:
                     self.stats["disconnected"] += 1
+                    self.stats["disconnected_" + phase] += 1
+                    metrics["disconnected"] += 1
             finally:
                 for task in (work, watcher):
                     if not task.done():
