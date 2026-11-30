@@ -11,7 +11,7 @@ import time
 
 import uvicorn
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -37,8 +37,8 @@ def number(name, default, minimum, maximum, kind=float):
 
 @dataclass(frozen=True)
 class Config:
-    api_key: str
-    token: str
+    api_key: str = field(repr=False)
+    token: str = field(repr=False)
     rpm: int = 25
     window: float = 60
     holdout: float = 0
@@ -54,6 +54,26 @@ class Config:
     adaptive_min: int = 1
     adaptive_interval: float = 60
     adaptive_successes: int = 10
+    stats_token: str = field(default="", repr=False)
+
+    def __post_init__(self):
+        if not self.stats_token:
+            return
+        collisions = tuple(
+            name for name, credential in (("proxy_token", self.token), ("api_key", self.api_key))
+            if self.stats_token == credential
+        )
+        if collisions:
+            log.warning(
+                "RATE_LIMIT_STATS_TOKEN collides with %s; monitoring access disabled",
+                ", ".join(collisions),
+                extra={"collision_classes": collisions},
+            )
+        elif not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", self.stats_token):
+            log.warning("RATE_LIMIT_STATS_TOKEN is invalid; monitoring access disabled")
+        else:
+            return
+        object.__setattr__(self, "stats_token", "")
 
     @classmethod
     def from_env(cls):
@@ -79,7 +99,8 @@ class Config:
                    adaptive_initial=number("RATE_LIMIT_ADAPTIVE_INITIAL_CONCURRENCY", 0, 0, 16, int),
                    adaptive_min=number("RATE_LIMIT_ADAPTIVE_MIN_CONCURRENCY", 1, 1, 16, int),
                    adaptive_interval=number("RATE_LIMIT_ADAPTIVE_INTERVAL_SECONDS", 60, 10, 600),
-                   adaptive_successes=number("RATE_LIMIT_ADAPTIVE_SUCCESS_TARGET", 10, 1, 100, int))
+                   adaptive_successes=number("RATE_LIMIT_ADAPTIVE_SUCCESS_TARGET", 10, 1, 100, int),
+                   stats_token=os.getenv("RATE_LIMIT_STATS_TOKEN", ""))
         if config.adaptive_initial and not config.adaptive_min <= config.adaptive_initial <= config.max_concurrency:
             raise ValueError("Adaptive concurrency requires min <= initial <= max")
         return config
@@ -183,7 +204,7 @@ class Gate:
     def concurrency_limit(self):
         return self.effective_concurrency if self.config.adaptive_initial else self.config.max_concurrency
 
-    def blocking_reason(self, now):
+    def blocking_reason(self, now, rpm):
         # Most immediate global admission constraint; not a cumulative timer.
         if self.draining:
             return 'draining'
@@ -191,7 +212,7 @@ class Gate:
             return 'cooldown'
         if self.active >= self.concurrency_limit:
             return 'concurrency'
-        if len(self.starts) >= self.config.rpm:
+        if rpm >= self.config.rpm:
             return 'rpm'
         if self.next_send > now:
             return 'pacing'
@@ -241,9 +262,10 @@ class Gate:
 
     def snapshot(self):
         now = time.monotonic()
-        self.trim(now)
+        cutoff = now - self.config.window
+        rpm = sum(start > cutoff for start in self.starts)
         return {
-            "rpm": len(self.starts),
+            "rpm": rpm,
             "limit": self.config.rpm,
             "peak_rpm": self.peak_rpm,
             "active": self.active,
@@ -253,7 +275,7 @@ class Gate:
             "adaptive_enabled": bool(self.config.adaptive_initial),
             "adaptive_increases": self.adaptive_increases,
             "adaptive_decreases": self.adaptive_decreases,
-            "queue_blocked_by": self.blocking_reason(now) if self.waiters else None,
+            "queue_blocked_by": self.blocking_reason(now, rpm) if self.waiters else None,
             "peak_active": self.peak_active,
             "queued": len(self.waiters),
             "cooldown_seconds": max(0, math.ceil(self.cooldown - now)),
@@ -409,13 +431,26 @@ class Proxy:
         if not self.client or not self.config or not self.gate:
             await reply(503, "Proxy not ready")
             return
-        expected = ("Bearer " + self.config.token).encode()
-        if not hmac.compare_digest(request.headers.get("authorization", "").encode(), expected):
-            await reply(401, "Invalid proxy token")
+        authorization = request.headers.getlist("authorization")
+        proxy_auth = monitor_auth = False
+        stats_route = path == "/stats" and method == "GET"
+        if len(authorization) == 1:
+            supplied = authorization[0].encode("latin-1")
+            proxy_auth = hmac.compare_digest(supplied, ("Bearer " + self.config.token).encode())
+            raw_path = scope.get("raw_path")
+            # ASGI may omit raw_path or set it to None. The decoded path alone
+            # cannot prove that the client used the literal /stats path.
+            if (stats_route and raw_path == b"/stats" and scope["query_string"] == b""
+                    and self.config.stats_token and not proxy_auth):
+                monitor_auth = hmac.compare_digest(supplied, ("Bearer " + self.config.stats_token).encode())
+        if not (proxy_auth or monitor_auth):
+            await reply(401, "Invalid proxy token", {"Cache-Control": "no-store"})
             return
-        if path == "/stats" and method == "GET":
-            await JSONResponse({**self.stats, **self.gate.snapshot(), "pending": self.pending, "by_model": self.model_snapshot()},
-                headers={"Cache-Control": "no-store"})(scope, receive, send)
+        if stats_route:
+            snapshot = {**self.stats, **self.gate.snapshot(), "pending": self.pending}
+            if proxy_auth:
+                snapshot["by_model"] = self.model_snapshot()
+            await JSONResponse(snapshot, headers={"Cache-Control": "no-store"})(scope, receive, send)
             return
         if (path, method) not in PATHS:
             await reply(404, "Unsupported NVIDIA endpoint")

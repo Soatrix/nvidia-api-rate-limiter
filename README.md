@@ -15,7 +15,15 @@ Paperclip -> local HTTP relay -> FCC -> NVIDIA rate limiter -> NVIDIA NIM
 - No request-body rewriting, tool-history pruning, model switching or fabricated SSE events. Raw streaming bytes are forwarded. Client disconnect cancels queued/active work and releases its admission slot.
 - Separate proxy token authenticates FCC; the real NVIDIA credential lives only in the limiter. TLS verification remains on. The upstream host and supported routes are fixed.
 - Startup waits 60 seconds before its first upstream attempt to avoid reusing the previous process's rolling window. Counters are in-memory, not distributed. **Never scale beyond one replica or use overlapping rolling updates.** Every consumer of the real NVIDIA key must use this limiter. Other NVIDIA token, daily, model and capacity quotas can still cause 429.
-- GET /health is local readiness only; GET /stats requires Bearer proxy token; GET / is a small browser dashboard (token entered manually, not persisted). No prompt, response or credential logging.
+- GET /health is local readiness only. The proxy token still grants GET /stats with aggregate and per-model counters and can be entered manually in the browser dashboard. A separate optional monitoring token grants only aggregate counters on exact GET /stats without a query string. No prompt, response or credential logging.
+
+### Aggregate monitoring
+
+Leave `RATE_LIMIT_STATS_TOKEN` unset to disable dedicated monitoring access. To enable it, configure an independently generated secret of 32–128 ASCII letters, digits, underscores or hyphens on the limiter. An invalid value or one matching either existing credential disables monitoring access and emits a warning without the value. The reader sends a single `Authorization: Bearer <monitoring token>` header over the private service route. Store and inject that header on the server side of a scoped connector. Both stats views send `Cache-Control: no-store`.
+
+Monitoring requires the server to provide the original request path through ASGI `raw_path`, which the bundled Uvicorn server supplies. Requests with encoded variants or missing raw path metadata are denied for the monitoring credential. Forward the literal `/stats` path and reject rewritten or encoded paths at any intermediary.
+
+The monitoring response contains only process-local totals, rolling-window RPM, limits, occupancy, queue state and timing summaries. Counters reset when the limiter process restarts. Attempts include retries and model discovery. Completed responses are successful upstream HTTP streams that finished forwarding. The monitoring view omits per-model labels and counters.
 
 ## Docker / EasyPanel
 
@@ -89,6 +97,7 @@ Use a reachable FCC address. Paperclip's existing managed connection/relay remai
 
 | Variable | Default |
 |---|---|
+| RATE_LIMIT_STATS_TOKEN | Unset (optional aggregate monitoring token) |
 | RATE_LIMIT_RPM | 25 (1–40) |
 | RATE_LIMIT_MAX_CONCURRENCY | 1 (1–16; recommended initial executive test: 4) |
 | RATE_LIMIT_HOLDOUT | 0 seconds (optional minimum spacing between sends, no completion holdout) |
@@ -108,7 +117,7 @@ For Soatrix's reported 40 RPM allowance, retain a 35 RPM hard ceiling. The optio
 
 ## Observability
 
-Authenticated GET /stats retains existing counters and now reports:
+Authenticated GET /stats reports:
 
 - active: admitted upstream attempts (including streaming and response cleanup); max_concurrency: configured cap; peak_active: maximum observed since startup.
 - pending: all admitted or waiting downstream requests, including body reads; queued: attempts currently awaiting admission.
@@ -118,7 +127,7 @@ Authenticated GET /stats retains existing counters and now reports:
 - cooldown_seconds: remaining global admission cooldown, including startup holdout. A 429 may extend it while in-flight requests finish normally.
 - effective_concurrency, adaptive_enabled, adaptive_increases/decreases: current admission capacity and adjustment counters, distinct from the configured hard upper bound. A reduction may temporarily leave active above effective until existing streams drain.
 - queue_blocked_by: snapshot of the immediate admission constraint (cooldown, concurrency, rpm, pacing, draining or null), not time spent in each state.
-- by_model: bounded model-name buckets (up to 32 distinct keys plus overflow), including /v1/models, request/attempt/retry/429/outcome counts, admitted wait, full attempt duration and time to upstream headers. No prompts, response bodies or credentials are returned; malformed model names are grouped. Header latency is not first-token latency.
+- by_model (proxy token only): bounded model-name buckets (up to 32 distinct keys plus overflow), including /v1/models, request/attempt/retry/429/outcome counts, admitted wait, full attempt duration and time to upstream headers. Model labels come from request JSON. Malformed model names are grouped. Header latency does not measure first-token latency.
 - disconnected_reading_body/queued/upstream/streaming: where downstream HTTP disconnect occurred. These counters do not prove the cause or capture every external caller cancellation.
 
 Counters reset on process restart. Metrics are per attempt except completed/failed/queue_rejected/disconnected, which are downstream request outcomes; they are not interchangeable. High queued/active with low RPM indicates concurrency or slow responses, not RPM saturation. If active never exceeds 1 while max_concurrency is 4 and queued is 0, inspect FCC/Paperclip admission limits before raising the limiter cap.
