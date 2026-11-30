@@ -10,6 +10,7 @@ Paperclip -> local HTTP relay -> FCC -> NVIDIA rate limiter -> NVIDIA NIM
 
 - One worker/replica, configurable concurrent upstream responses (including SSE), FIFO admission with bounded pending requests. Default concurrency remains 1 for compatibility; set 4 for the four-executive workload.
 - A global rolling 60-second quota counts **every outgoing attempt**, even HTTP errors, connection failures and retries. Each send is spaced by at least 60/RPM seconds; an optional additional minimum send-spacing floor can be set. Slow streams no longer block unrelated requests while capacity remains.
+- Optional adaptive concurrency starts at a configured safe ceiling, halves admission capacity on 429 (at most once per adjustment interval), and adds one slot only after a clean interval, enough successful downstream responses and queued demand. In-flight streams are not cancelled by a reduction. The hard rolling RPM ceiling and global cooldown remain unchanged.
 - HTTP 429 applies a shared cooldown and bounded exponential backoff, honouring numeric or HTTP-date Retry-After; retries happen only before downstream headers are sent. Exhaustion returns HTTP 429 with Retry-After (the upstream error when returned directly, or a local retry-budget error if readmission times out). Already-running streams continue during a cooldown; all new attempts and retries wait. Partial streams are never replayed.
 - No request-body rewriting, tool-history pruning, model switching or fabricated SSE events. Raw streaming bytes are forwarded. Client disconnect cancels queued/active work and releases its admission slot.
 - Separate proxy token authenticates FCC; the real NVIDIA credential lives only in the limiter. TLS verification remains on. The upstream host and supported routes are fixed.
@@ -27,10 +28,14 @@ Set the limiter's environment in EasyPanel (not in Git):
 NVIDIA_NIM_API_KEY=<real NVIDIA key>
 RATE_LIMIT_PROXY_TOKEN=<distinct random 32+ character token>
 RATE_LIMIT_RPM=35
-RATE_LIMIT_MAX_CONCURRENCY=4
+RATE_LIMIT_MAX_CONCURRENCY=10
+RATE_LIMIT_ADAPTIVE_INITIAL_CONCURRENCY=4
+RATE_LIMIT_ADAPTIVE_MIN_CONCURRENCY=1
+RATE_LIMIT_ADAPTIVE_INTERVAL_SECONDS=60
+RATE_LIMIT_ADAPTIVE_SUCCESS_TARGET=10
 RATE_LIMIT_MAX_PENDING=64
 RATE_LIMIT_HOLDOUT=0
-RATE_LIMIT_MAX_ATTEMPTS=3
+RATE_LIMIT_MAX_ATTEMPTS=2
 RATE_LIMIT_QUEUE_TIMEOUT=300
 RATE_LIMIT_READ_TIMEOUT=600
 RATE_LIMIT_SHUTDOWN_TIMEOUT=90
@@ -87,7 +92,11 @@ Use a reachable FCC address. Paperclip's existing managed connection/relay remai
 | RATE_LIMIT_RPM | 25 (1–40) |
 | RATE_LIMIT_MAX_CONCURRENCY | 1 (1–16; recommended initial executive test: 4) |
 | RATE_LIMIT_HOLDOUT | 0 seconds (optional minimum spacing between sends, no completion holdout) |
-| RATE_LIMIT_MAX_ATTEMPTS | 3 total attempts |
+| RATE_LIMIT_ADAPTIVE_INITIAL_CONCURRENCY | 0 (disabled/fixed), 1–16 to enable |
+| RATE_LIMIT_ADAPTIVE_MIN_CONCURRENCY | 1 (must be <= initial when enabled) |
+| RATE_LIMIT_ADAPTIVE_INTERVAL_SECONDS | 60 (10–600; minimum adjustment/recovery interval) |
+| RATE_LIMIT_ADAPTIVE_SUCCESS_TARGET | 10 (1–100 completed successful responses before increasing) |
+| RATE_LIMIT_MAX_ATTEMPTS | 3 total attempts (recommended rollout profile: 2) |
 | RATE_LIMIT_BACKOFF_SECONDS | 15 (doubles, up to 120 unless Retry-After is longer) |
 | RATE_LIMIT_QUEUE_TIMEOUT | 300 seconds admission/retry budget |
 | RATE_LIMIT_READ_TIMEOUT | 600 seconds upstream idle read timeout |
@@ -95,7 +104,7 @@ Use a reachable FCC address. Paperclip's existing managed connection/relay remai
 | RATE_LIMIT_MAX_PENDING | 32 (includes active request) |
 | HOST / PORT | 127.0.0.1 / 8000 (Docker HOST=0.0.0.0) |
 
-For Soatrix's 40 RPM allowance, the suggested V2 settings are 35 RPM and 4 concurrent requests. Start with lower concurrency/RPM if the provider rejects requests; increase cautiously. Existing RATE_LIMIT_HOLDOUT values are interpreted as a minimum send-spacing floor, not a post-completion pause. Retain a single replica even when enabling concurrency. A request whose queue budget expires gets HTTP 503; an upstream 429 after retries remains a 429. Non-429 errors and network errors are not blindly replayed. Queue waits send no fake SSE frames before upstream status is known. The total stream duration is not limited by the queue timeout. Supported routes: GET /v1/models, POST /v1/chat/completions; other NVIDIA APIs (e.g. audio) are not routed by this implementation.
+For Soatrix's reported 40 RPM allowance, retain a 35 RPM hard ceiling. The optional adaptive rollout profile above starts with four slots, reduces on 429 toward one slot and can gradually increase to ten only after sustained clean demand. This is an experimental upper bound, not a promise of 35 RPM or proof the upstream supports ten concurrent calls. At 17.3 seconds mean occupied-slot time, four slots sustain about 14 attempts/minute before cooldown; ten slots could approach the 35 RPM ceiling if upstream conditions permit. If persistent 429s occur even at one slot, reduce the configured RPM and investigate model/token/account quota, Retry-After and other callers. Do not scope unknown 429s to one model: all models share a global cooldown unless the provider provides verified scope information. Keep the existing fixed mode by leaving adaptive initial at zero. The recommended two total attempts reduce amplification from nested caller retries. Existing RATE_LIMIT_HOLDOUT values are interpreted as a minimum send-spacing floor, not a post-completion pause. Retain a single replica even when enabling concurrency. A request whose queue budget expires gets HTTP 503; an upstream 429 after retries remains a 429. Non-429 errors and network errors are not blindly replayed. Queue waits send no fake SSE frames before upstream status is known. The total stream duration is not limited by the queue timeout. Supported routes: GET /v1/models, POST /v1/chat/completions; other NVIDIA APIs (e.g. audio) are not routed by this implementation.
 
 ## Observability
 
@@ -107,8 +116,16 @@ Authenticated GET /stats retains existing counters and now reports:
 - admissions and finished_attempts: counted upstream attempt reservations and releases, including errors/cancellations.
 - avg_queue_wait_seconds / max_queue_wait_seconds: waits of admitted attempts, including retries; avg_upstream_duration_seconds / max_upstream_duration_seconds: time occupying an upstream slot including streaming/cleanup.
 - cooldown_seconds: remaining global admission cooldown, including startup holdout. A 429 may extend it while in-flight requests finish normally.
+- effective_concurrency, adaptive_enabled, adaptive_increases/decreases: current admission capacity and adjustment counters, distinct from the configured hard upper bound. A reduction may temporarily leave active above effective until existing streams drain.
+- queue_blocked_by: snapshot of the immediate admission constraint (cooldown, concurrency, rpm, pacing, draining or null), not time spent in each state.
+- by_model: bounded model-name buckets (up to 32 distinct keys plus overflow), including /v1/models, request/attempt/retry/429/outcome counts, admitted wait, full attempt duration and time to upstream headers. No prompts, response bodies or credentials are returned; malformed model names are grouped. Header latency is not first-token latency.
+- disconnected_reading_body/queued/upstream/streaming: where downstream HTTP disconnect occurred. These counters do not prove the cause or capture every external caller cancellation.
 
 Counters reset on process restart. Metrics are per attempt except completed/failed/queue_rejected/disconnected, which are downstream request outcomes; they are not interchangeable. High queued/active with low RPM indicates concurrency or slow responses, not RPM saturation. If active never exceeds 1 while max_concurrency is 4 and queued is 0, inspect FCC/Paperclip admission limits before raising the limiter cap.
+
+## Agent verification and caller deadlines
+
+Do not submit all 45 agent checks simultaneously. Keep agents eligible but stagger verification and task dispatch; verify actual scheduler behavior. The queue timeout is a total admission/retry budget, not a downstream caller deadline or a maximum stream duration. FCC and ACPX/Paperclip verification must tolerate queue delay plus upstream time to headers and any caller-specific processing; an upstream read timeout is an idle read timeout, not an overall wall-clock limit. Increasing this limiter's timeout alone cannot prevent a shorter caller from cancelling. Do not emit fake SSE frames or early success headers to conceal a queued request. Confirm actual caller settings and redacted failure timings before changing them. Track 429 and disconnect rates by model and phase after the new profile is deployed, and compare successful completed work rather than attempts alone. Never raise limits merely to fill the queue.
 
 ## Tests and publishing
 
