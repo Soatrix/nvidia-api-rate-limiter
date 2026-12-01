@@ -3,6 +3,9 @@ on:
   pull_request:
   push:
     branches: [main, 'feat/**']
+concurrency:
+  group: limiter-release-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -72,4 +75,36 @@ jobs:
           push: true
           tags: |
             ghcr.io/soatrix/nvidia-api-rate-limiter:latest
+            ghcr.io/soatrix/nvidia-api-rate-limiter:qualified
             ghcr.io/soatrix/nvidia-api-rate-limiter:sha-${{ github.sha }}
+
+  deploy:
+    needs: [test, publish]
+    if: github.repository == 'Soatrix/nvidia-api-rate-limiter' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Verify current revision and request deployment once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEBHOOK: ${{ secrets.EASYPANEL_DEPLOY_WEBHOOK }}
+          DEPLOY_IMAGE: ${{ vars.EASYPANEL_DEPLOY_IMAGE }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]] || { echo "Superseded revision; skipping deployment"; exit 0; }
+          [[ "$DEPLOY_IMAGE" == ghcr.io/soatrix/nvidia-api-rate-limiter:qualified ]] || { echo "::error::Confirm EasyPanel uses ghcr.io/soatrix/nvidia-api-rate-limiter:qualified by setting EASYPANEL_DEPLOY_IMAGE"; exit 1; }
+          # A previous successful deployment request for this SHA is not repeated.
+          runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/docker.yml/runs?head_sha=$GITHUB_SHA&per_page=100" --jq '.workflow_runs[].id')
+          for id in $runs; do
+            if gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "deploy" and .conclusion == "success") | .id' | grep -q .; then
+              echo "Deployment already accepted for this revision"; exit 0
+            fi
+          done
+          [[ "$WEBHOOK" == https://* ]] || { echo "::error::Missing HTTPS deployment webhook"; exit 1; }
+          # Do not retry a non-idempotent POST or follow redirects.
+          code=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 60 --proto '=https' --request POST "$WEBHOOK" 2>/dev/null) || { echo "::error::Webhook outcome unknown; inspect EasyPanel before retrying"; exit 1; }
+          [[ "$code" =~ ^2[0-9][0-9]$ ]] || { echo "::error::EasyPanel returned HTTP $code"; exit 1; }
+          echo "Deployment accepted; verify running image and health in EasyPanel."
